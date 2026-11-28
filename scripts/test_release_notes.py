@@ -39,3 +39,11 @@ class ReleaseNoteTest(unittest.TestCase):
 
     def test_unknown_type(self):
         self.assertEqual(self.entry("검색 동작 변경")[0], "기타 변경")
+
+    def test_pr_lookup_failure_preserves_commit_link(self):
+        with patch.dict(notes.os.environ, {"GH_TOKEN": "test"}), patch.object(
+            notes.subprocess, "check_output", side_effect=OSError("unavailable")
+        ) as api:
+            _, entry, _ = notes.commit_entry("abcdef0123", "작성자", "fix: 수정", "repo")
+        self.assertEqual(api.call_count, 2)
+        self.assertIn("repo/commit/abcdef0123", entry)

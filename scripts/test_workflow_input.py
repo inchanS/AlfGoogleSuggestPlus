@@ -28,3 +28,10 @@ class SearchInputTests(unittest.TestCase):
         self.assertEqual(show["type"], "alfred.workflow.utility.showalfred")
         self.assertEqual(show["config"]["argument"], "{var:search_keyword} ")
         self.assertFalse(show["config"]["leftcursor"])
+
+        update = next(c for c in branch["config"]["conditions"] if c["inputstring"] == "{var:suggest_action}")
+        self.assertEqual(update["matchstring"], "^update$")
+        install = next(e for e in edges[branch["uid"]] if e.get("sourceoutputuid") == update["uid"])
+        self.assertIn("--update install", objects[install["destinationuid"]]["config"]["script"])
+        search = next(e for e in edges[branch["uid"]] if e.get("sourceoutputuid") not in (update["uid"], prompt["uid"]))
+        self.assertEqual(objects[search["destinationuid"]]["type"], "alfred.workflow.action.openurl")

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -61,7 +62,11 @@ func TestReleaseInstall(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = member.Write([]byte("fixture")); err != nil {
+		body := "fixture"
+		if name == "info.plist" {
+			body = `<plist version="1.0"><dict><key>bundleid</key><string>com.inchans.alfgooglesuggestplus</string><key>version</key><string>1.10.0</string></dict></plist>`
+		}
+		if _, err = member.Write([]byte(body)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -83,12 +88,26 @@ func TestReleaseInstall(t *testing.T) {
 		{"missing asset", "v1.10.0", 200, "source.zip", 0, true},
 		{"no releases", "", 404, "", 0, false},
 		{"API unavailable", "", 503, "", 0, true},
+		{"large download", "v1.10.0", 200, assetName, 1, true},
+		{"large manifest", "v1.10.0", 200, assetName, 1, true},
 		{"broken download", "v1.10.0", 200, assetName, 1, true},
 		{"invalid archive", "v1.10.0", 200, assetName, 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("alfred_workflow_cache", t.TempDir())
 			t.Setenv("TMPDIR", t.TempDir())
+			updates := filepath.Join(cache.Dir(), "updates")
+			if err := os.MkdirAll(updates, 0700); err != nil {
+				t.Fatal(err)
+			}
+			oldPackage := filepath.Join(updates, "AlfGoogleSuggestPlus-old.alfredworkflow")
+			if err := os.WriteFile(oldPackage, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			old := time.Now().Add(-25 * time.Hour)
+			if err := os.Chtimes(oldPackage, old, old); err != nil {
+				t.Fatal(err)
+			}
 			downloads := 0
 			client := &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
 				if r.URL.String() == releaseAPI {
@@ -98,6 +117,30 @@ func TestReleaseInstall(t *testing.T) {
 					t.Fatal(r.URL)
 				}
 				downloads++
+				if tc.name == "large download" {
+					resp, _ := reply(200, "")
+					file, err := os.Open("/dev/zero")
+					if err != nil {
+						t.Fatal(err)
+					}
+					resp.Body = file
+					return resp, nil
+				}
+				if tc.name == "large manifest" {
+					var body bytes.Buffer
+					z := zip.NewWriter(&body)
+					w, err := z.Create("info.plist")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err = w.Write([]byte(strings.Repeat(" ", maxPlist+1))); err != nil {
+						t.Fatal(err)
+					}
+					if err = z.Close(); err != nil {
+						t.Fatal(err)
+					}
+					return reply(200, body.String())
+				}
 				if tc.name == "broken download" {
 					return reply(503, "failed")
 				}
@@ -115,9 +158,25 @@ func TestReleaseInstall(t *testing.T) {
 				}
 				return err
 			})
+			if _, statErr := os.Stat(oldPackage); !os.IsNotExist(statErr) {
+				t.Fatal("old installer retained", statErr)
+			}
+			files, readErr := os.ReadDir(updates)
+			if readErr != nil || (opened && len(files) != 1) || (!opened && len(files) != 0) {
+				t.Fatal("unexpected installer files", files, readErr)
+			}
 			if (err != nil) != tc.wantErr || downloads != tc.downloads || opened != (tc.downloads == 1 && !tc.wantErr) {
 				t.Fatalf("downloads=%d opened=%v err=%v", downloads, opened, err)
 			}
 		})
+	}
+}
+
+func TestPackageIdentity(t *testing.T) {
+	for _, tc := range []struct{ id, version string }{{"another.workflow", "1.2.3"}, {bundleID, "1.2.2"}} {
+		body := fmt.Sprintf("<plist><dict><key>bundleid</key><string>%s</string><key>version</key><string>%s</string></dict></plist>", tc.id, tc.version)
+		if validateMember(bytes.NewBufferString(body), "info.plist", "v1.2.3") == nil {
+			t.Fatal(tc)
+		}
 	}
 }

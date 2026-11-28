@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,10 @@ const (
 	releaseAPI    = "https://api.github.com/repos/inchanS/AlfGoogleSuggestPlus/releases/latest"
 	assetName     = "AlfGoogleSuggestPlus.alfredworkflow"
 	releaseKey    = "__latest_release"
+	bundleID      = "com.inchans.alfgooglesuggestplus"
+	maxDownload   = 32 << 20
+	maxUnpacked   = 64 << 20
+	maxPlist      = 1 << 20
 	week          = 7 * 24 * time.Hour
 )
 
@@ -96,8 +101,10 @@ func checkRelease(client *http.Client) (string, error) {
 }
 
 // Claim a due check before spawning. The lock also covers concurrent keystrokes.
-func schedule(dir string, start func() error) {
-	if _, fresh := cache.Read(releaseKey, week); fresh {
+func schedule(dir string, start func() error) (tag string) {
+	data, checked := cache.Read(releaseKey, 0)
+	tag = string(data)
+	if time.Since(checked) <= week {
 		return
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -121,14 +128,17 @@ func schedule(dir string, start func() error) {
 	if err := start(); err != nil {
 		_ = stamp.Truncate(0)
 	}
+	return
 }
 
-func startCheck() error {
+func startCheck() error { return startBackground("--update", "check") }
+
+func startBackground(args ...string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(exe, "--update", "check")
+	cmd := exec.Command(exe, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		return err
@@ -137,6 +147,16 @@ func startCheck() error {
 }
 
 func install(client *http.Client, current string, open func(string) error) (string, error) {
+	dir := filepath.Join(cache.Dir(), "updates")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	old, _ := filepath.Glob(filepath.Join(dir, "AlfGoogleSuggestPlus-*.alfredworkflow"))
+	for _, path := range old {
+		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() && time.Since(info.ModTime()) > 24*time.Hour {
+			_ = os.Remove(path)
+		}
+	}
 	tag, err := checkRelease(client)
 	if err != nil {
 		return "", err
@@ -155,14 +175,17 @@ func install(client *http.Client, current string, open func(string) error) (stri
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("다운로드 HTTP %d", resp.StatusCode)
 	}
-	f, err := os.CreateTemp("", "AlfGoogleSuggestPlus-*.alfredworkflow")
+	f, err := os.CreateTemp(dir, "AlfGoogleSuggestPlus-*.alfredworkflow")
 	if err != nil {
 		return "", err
 	}
-	_, copyErr := io.Copy(f, resp.Body)
+	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, maxDownload+1))
+	if n > maxDownload {
+		copyErr = errors.New("설치 패키지가 다운로드 크기 제한을 초과했습니다")
+	}
 	err = errors.Join(copyErr, f.Close())
 	if err == nil {
-		err = validatePackage(f.Name())
+		err = validatePackage(f.Name(), tag)
 	}
 	if err == nil {
 		err = open(f.Name())
@@ -175,24 +198,58 @@ func install(client *http.Client, current string, open func(string) error) (stri
 }
 
 // Reject incomplete downloads and unrelated ZIP files before handing off to Alfred.
-func validatePackage(path string) error {
+func validatePackage(path, tag string) error {
 	archive, err := zip.OpenReader(path)
 	if err != nil {
 		return fmt.Errorf("설치 패키지를 읽을 수 없습니다: %w", err)
 	}
 	defer archive.Close()
+	seen := make(map[string]bool)
+	var total uint64
+	for _, entry := range archive.File {
+		if seen[entry.Name] || entry.UncompressedSize64 > maxUnpacked-total {
+			return errors.New("중복 항목 또는 크기 제한을 초과한 설치 패키지")
+		}
+		total += entry.UncompressedSize64
+		seen[entry.Name] = true
+	}
 	for _, name := range []string{"info.plist", "googlesuggest"} {
 		member, err := archive.Open(name)
 		if err != nil {
-			return fmt.Errorf("설치 패키지에 %s 파일이 없습니다", name)
+			return fmt.Errorf("설치 패키지의 %s: %w", name, err)
 		}
-		n, readErr := io.Copy(io.Discard, member)
-		err = errors.Join(readErr, member.Close())
+		err = validateMember(member, name, tag)
+		if err = errors.Join(err, member.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateMember(member io.Reader, name, tag string) error {
+	if name == "googlesuggest" {
+		n, err := io.Copy(io.Discard, io.LimitReader(member, maxUnpacked+1))
 		if err != nil {
-			return fmt.Errorf("설치 패키지의 %s 파일을 읽을 수 없습니다: %w", name, err)
+			return err
 		}
-		if n == 0 {
-			return fmt.Errorf("설치 패키지의 %s 파일이 비어 있습니다", name)
+		if n == 0 || n > maxUnpacked {
+			return errors.New("실행 파일 크기가 올바르지 않습니다")
+		}
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(member, maxPlist+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > maxPlist {
+		return errors.New("info.plist 크기 제한 초과")
+	}
+	for key, want := range map[string]string{"bundleid": bundleID, "version": strings.TrimPrefix(tag, "v")} {
+		cmd := exec.Command("/usr/bin/plutil", "-extract", key, "raw", "-expect", "string", "-o", "-", "-")
+		cmd.Stdin = bytes.NewReader(data)
+		value, err := cmd.Output()
+		if err != nil || strings.TrimSuffix(string(value), "\n") != want {
+			return fmt.Errorf("설치 패키지의 %s 값이 올바르지 않습니다", key)
 		}
 	}
 	return nil

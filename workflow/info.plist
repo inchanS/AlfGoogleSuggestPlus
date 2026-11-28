@@ -169,13 +169,13 @@
 					</dict>
 					<dict>
 						<key>inputstring</key>
-						<string>{query}</string>
+						<string>{var:suggest_action}</string>
 						<key>matchcasesensitive</key>
 						<true/>
 						<key>matchmode</key>
 						<integer>4</integer>
 						<key>matchstring</key>
-						<string>^workflow:update$</string>
+						<string>^update$</string>
 						<key>outputlabel</key>
 						<string>업데이트</string>
 						<key>uid</key>

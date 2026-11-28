@@ -5,11 +5,11 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
   pull-requests: read
 
 jobs:
-  release:
+  build:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +33,7 @@ jobs:
 
       - name: Test and package
         run: |
+          python3 -m unittest discover -s scripts
           go vet ./...
           go test -race ./...
           ./make.sh
@@ -58,9 +59,28 @@ jobs:
           argospm install translate-en_ko
           python "${args[@]}" > "$notes"
 
+      - name: Stage release notes
+        run: cp "$RUNNER_TEMP/release-notes.md" release-notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          if-no-files-found: error
+          path: |
+            AlfGoogleSuggestPlus.alfredworkflow
+            release-notes.md
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" AlfGoogleSuggestPlus.alfredworkflow \
-            --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "release-notes.md"

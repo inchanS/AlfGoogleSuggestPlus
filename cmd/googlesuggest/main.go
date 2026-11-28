@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,14 +19,21 @@ import (
 )
 
 const endpoint = "https://suggestqueries.google.com/complete/search"
+const suggestionMaxAge = 30 * time.Second
+const previewMaxAge = 5 * time.Minute
 const maxResponse = 1 << 20
 
+type itemVariables struct {
+	Action string `json:"suggest_action"`
+}
+
 type item struct {
-	UID          string `json:"uid"`
-	Title        string `json:"title"`
-	Arg          string `json:"arg"`
-	Autocomplete string `json:"autocomplete"`
-	Subtitle     string `json:"subtitle"`
+	Variables    *itemVariables `json:"variables,omitempty"`
+	UID          string         `json:"uid"`
+	Title        string         `json:"title"`
+	Arg          string         `json:"arg"`
+	Autocomplete string         `json:"autocomplete"`
+	Subtitle     string         `json:"subtitle"`
 }
 
 type feedback struct {
@@ -36,8 +44,16 @@ type feedback struct {
 }
 
 func fetch(client *http.Client, endpoint, query string) ([]byte, error) {
+	return fetchContext(context.Background(), client, endpoint, query)
+}
+
+func fetchContext(ctx context.Context, client *http.Client, endpoint, query string) ([]byte, error) {
 	params := url.Values{"output": {"chrome"}, "ie": {"utf8"}, "oe": {"utf8"}, "q": {query}}
-	resp, err := client.Get(endpoint + "?" + params.Encode())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+params.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -54,10 +70,27 @@ func fetch(client *http.Client, endpoint, query string) ([]byte, error) {
 
 type suggestionLoader func(string) ([]byte, error)
 
-func suggestions(load suggestionLoader, query string) ([]string, error) {
-	return cache.Load(cache.Key("google", query), 30*time.Second, func() ([]byte, error) { return load(query) }, func(body []byte) ([]string, error) {
-		return decodeSuggestions(body, query)
-	})
+func cachedSuggestions(query string) ([]string, time.Time) {
+	body, stamp := cache.Read(cache.Key("google", query), previewMaxAge)
+	if stamp.IsZero() {
+		return nil, stamp
+	}
+	words, _ := decodeSuggestions(body, query)
+	return words, stamp
+}
+
+func refreshSuggestions(load suggestionLoader, query string) ([]string, error) {
+	body, err := load(query)
+	if err != nil {
+		return nil, err
+	}
+	words, err := decodeSuggestions(body, query)
+	if err == nil {
+		if writeErr := cache.Write(cache.Key("google", query), body); writeErr != nil {
+			fmt.Fprintln(os.Stderr, writeErr)
+		}
+	}
+	return words, err
 }
 
 func decodeSuggestions(body []byte, query string) ([]string, error) {
@@ -129,7 +162,7 @@ func hangulKeys(r rune) string {
 	return string([]rune(initials)[n/(21*28)]) + vowels[n/28%21] + finals[n%28]
 }
 
-func search(load suggestionLoader, query, pendingQuery, sourceQuery string) feedback {
+func search(prefetch func(string), load suggestionLoader, query, pendingQuery, sourceQuery string) feedback {
 	out := feedback{Items: []item{}, SkipKnowledge: true}
 	if strings.TrimSpace(query) == "" {
 		_, _ = load("")
@@ -140,39 +173,34 @@ func search(load suggestionLoader, query, pendingQuery, sourceQuery string) feed
 		out.Items = append(out.Items, item{UID: uid, Title: word, Arg: word, Autocomplete: word, Subtitle: "Google에서 검색"})
 	}
 	add("direct", query)
-	// On the first pass, read fresh cached suggestions but never wait for HTTP.
-	// Alfred passes the query marker back on the requested rerun.
-	if query != pendingQuery {
-		load = func(string) ([]byte, error) {
+	words, stamp := cachedSuggestions(query)
+	listQuery := query
+	fresh := words != nil && time.Since(stamp) <= suggestionMaxAge
+	if !fresh {
+		if pendingQuery != query {
+			prefetch(query)
 			out.Rerun = 0.1
-			out.Variables = map[string]string{"pending_query": query}
-			return nil, errors.New("deferred suggestion request")
+		} else if updated, err := refreshSuggestions(load, query); err == nil {
+			words, fresh = updated, true
 		}
 	}
-	words, err := suggestions(load, query)
-	listQuery := query
-	if err == nil {
+	if fresh {
 		out.Variables = map[string]string{"suggestion_source": query}
 	} else {
-		previousInput := pendingQuery
-		if previousInput == "" {
-			previousInput = sourceQuery
+		out.Variables = map[string]string{"pending_query": query}
+		if time.Since(stamp) > previewMaxAge {
+			words = nil
 		}
-		if sourceQuery == "" || !continuesInput(previousInput, query) {
-			return out
+		if pendingQuery == "" {
+			pendingQuery = sourceQuery
 		}
-		// Replay the confirmed list exactly, including its original duplicate
-		// filtering. Freshness is checked separately for the new query.
-		body, ok := cache.Read(cache.Key("google", sourceQuery), 0)
-		if !ok {
-			return out
+		if words == nil && sourceQuery != query && sourceQuery != "" && continuesInput(pendingQuery, query) {
+			words, _ = cachedSuggestions(sourceQuery)
+			listQuery = sourceQuery
 		}
-		words, err = decodeSuggestions(body, sourceQuery)
-		if err != nil {
-			return out
+		if words != nil {
+			out.Variables["suggestion_source"] = listQuery
 		}
-		listQuery = sourceQuery
-		out.Variables = map[string]string{"pending_query": query, "suggestion_source": sourceQuery}
 	}
 	seen := map[string]bool{"": true, composeHangul(listQuery): true}
 	for _, word := range words {
@@ -186,6 +214,10 @@ func search(load suggestionLoader, query, pendingQuery, sourceQuery string) feed
 }
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "--cache" && os.Args[2] == "prune" {
+		cache.Prune()
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "--session" && os.Args[2] == "serve" {
 		if err := serveSession(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -215,22 +247,23 @@ func main() {
 	}
 	out := feedback{Items: []item{}, SkipKnowledge: true}
 	if query == updateCommand {
-		out.Items = append(out.Items, item{UID: updateCommand, Title: "업데이트 확인 및 설치", Arg: updateCommand, Subtitle: "Enter로 최신 GitHub 릴리스를 확인합니다"})
+		out.Items = append(out.Items, item{Variables: &itemVariables{Action: "update"}, UID: updateCommand, Title: "업데이트 확인 및 설치", Arg: updateCommand, Subtitle: "Enter로 최신 GitHub 릴리스를 확인합니다"})
 	} else {
 		dir := os.Getenv("alfred_workflow_cache")
 		auto := dir != "" && current != "" && os.Getenv("automatic_updates") != "0"
+		var tag string
 		if auto {
-			schedule(dir, startCheck)
+			tag = schedule(dir, startCheck)
 		}
-		out = search(sessionFetch, query, os.Getenv("pending_query"), os.Getenv("suggestion_source"))
-		if auto {
-			tag, _ := cache.Read(releaseKey, 0)
-			if newer(string(tag), current) {
-				out.Items = slices.Insert(out.Items, 1, item{UID: updateCommand, Title: "AlfGoogleSuggestPlus " + string(tag) + " 업데이트", Arg: updateCommand, Subtitle: "Enter로 내려받고 Alfred에서 설치"})
-			}
+		out = search(sessionPrefetch, sessionFetch, query, os.Getenv("pending_query"), os.Getenv("suggestion_source"))
+		if newer(tag, current) {
+			out.Items = slices.Insert(out.Items, 1, item{Variables: &itemVariables{Action: "update"}, UID: updateCommand, Title: "AlfGoogleSuggestPlus " + tag + " 업데이트", Arg: updateCommand, Subtitle: "Enter로 내려받고 Alfred에서 설치"})
 		}
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
 		os.Exit(1)
+	}
+	if cache.PruneDue() {
+		_ = startBackground("--cache", "prune")
 	}
 }

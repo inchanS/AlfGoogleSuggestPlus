@@ -44,11 +44,18 @@ def related_prs(commit, repo_url):
     if not os.environ.get("GH_TOKEN"):
         return []
     repo = repo_url.rstrip("/").rsplit("/", 2)[-2:]
-    numbers = subprocess.check_output([
+    command = [
         "gh", "api", "--paginate", f"repos/{'/'.join(repo)}/commits/{commit}/pulls",
         "--jq", ".[].number",
-    ], text=True).splitlines()
-    return [f"[PR #{n}]({repo_url}/pull/{n})" for n in numbers]
+    ]
+    for attempt in range(2):
+        try:
+            numbers = subprocess.check_output(command, text=True, timeout=10).splitlines()
+            return [f"[PR #{n}]({repo_url}/pull/{n})" for n in numbers]
+        except (subprocess.SubprocessError, OSError) as exc:
+            if attempt == 1:
+                print(f"PR lookup skipped for {commit[:7]}: {exc}", file=sys.stderr)
+    return []
 
 
 def commit_entry(commit, author, message, repo_url):

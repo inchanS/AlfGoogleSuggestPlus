@@ -50,7 +50,7 @@ func TestSessionReusesWarmConnectionAndExpires(t *testing.T) {
 		}
 		c.SetDeadline(time.Now().Add(time.Second))
 		var body []byte
-		err = json.NewEncoder(c).Encode(q)
+		err = json.NewEncoder(c).Encode(sessionRequest{Query: q})
 		if err == nil {
 			err = json.NewDecoder(c).Decode(&body)
 		}
@@ -86,5 +86,75 @@ func TestSessionReusesWarmConnectionAndExpires(t *testing.T) {
 	first := <-peers
 	if <-peers != first || <-peers != first {
 		t.Fatal("connection was not reused")
+	}
+}
+
+func TestSessionPrefetchHandoff(t *testing.T) {
+	for _, completeFirst := range []bool{true, false} {
+		jobs := sessionLookups{jobs: make(map[string]*lookup)}
+		started := make(chan string, 4)
+		release := make(chan struct{})
+		client := &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+			q := r.URL.Query().Get("q")
+			started <- q
+			select {
+			case <-release:
+				return reply(200, q)
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		})}
+		start := func(q string) *lookup {
+			return jobs.request(sessionRequest{Query: q, Prefetch: true, InputStarted: time.Now().UnixNano()}, client, endpoint)
+		}
+		old := start("서")
+		if <-started != "서" {
+			t.Fatal("wrong initial lookup")
+		}
+		current := start("서울")
+		if jobs.request(sessionRequest{Query: "earlier", Prefetch: true, InputStarted: 1}, client, endpoint) != nil {
+			t.Fatal("late prefetch admitted")
+		}
+		<-old.done
+		if old.body != nil || <-started != "서울" || start("서울") != current {
+			t.Fatal("superseded or duplicate prefetch")
+		}
+		if completeFirst {
+			close(release)
+			<-current.done
+		}
+		joined := jobs.request(sessionRequest{Query: "서울"}, client, endpoint)
+		if !completeFirst {
+			start("서울역") // A rerun already waiting for 서울 keeps its reply.
+			close(release)
+		}
+		<-joined.done
+		jobs.active.Wait()
+		if joined != current || string(joined.body) != "서울" {
+			t.Fatal("rerun did not receive its prefetched response")
+		}
+	}
+}
+
+func TestUnresponsiveSessionRespectsBudget(t *testing.T) {
+	t.Setenv("alfred_workflow_cache", t.TempDir())
+	dir := sessionDir()
+	if err := privateSessionDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	l, err := net.Listen("unix", filepath.Join(dir, "session-v3.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	// The listener accepts queued connections but never supplies a response.
+	start := time.Now()
+	if _, err := sessionFetch(""); err != nil || time.Since(start) > 500*time.Millisecond {
+		t.Fatal("warmup waited for the worker", err)
+	}
+	start = time.Now()
+	if _, err := sessionFetch("slow"); err == nil || time.Since(start) > requestTimeout+400*time.Millisecond {
+		t.Fatal("socket and fallback exceeded the shared deadline", time.Since(start), err)
 	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"github.com/inchanS/AlfGoogleSuggestPlus/internal/cache"
 	"io"
 	"net/http"
 	"os"
@@ -37,7 +38,7 @@ func TestQueryAndCache(t *testing.T) {
 				return reply(200, string(data))
 			})}
 			for i := 0; i < 2; i++ {
-				out := search(func(q string) ([]byte, error) { return fetch(c, endpoint, q) }, q, q, "")
+				out := search(func(string) {}, func(q string) ([]byte, error) { return fetch(c, endpoint, q) }, q, q, "")
 				if !out.SkipKnowledge || len(out.Items) != 3 || out.Items[0].Arg != q || out.Items[1].Arg != "second" || out.Items[2].Arg != "first" {
 					t.Fatal(out)
 				}
@@ -53,14 +54,14 @@ func TestQueryAndCache(t *testing.T) {
 			if err := os.Chtimes(files[0], old, old); err != nil {
 				t.Fatal(err)
 			}
-			search(func(q string) ([]byte, error) { return fetch(c, endpoint, q) }, q, q, "")
+			search(func(string) {}, func(q string) ([]byte, error) { return fetch(c, endpoint, q) }, q, q, "")
 			if calls != 2 {
 				t.Fatal("expired cache used")
 			}
 			if err := os.WriteFile(files[0], []byte("broken"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			search(func(q string) ([]byte, error) { return fetch(c, endpoint, q) }, q, q, "")
+			search(func(string) {}, func(q string) ([]byte, error) { return fetch(c, endpoint, q) }, q, q, "")
 			if calls != 3 {
 				t.Fatal("corrupt cache used")
 			}
@@ -93,7 +94,7 @@ func TestFailureAndEmpty(t *testing.T) {
 				}
 			})}
 			for i := 0; i < 2; i++ {
-				out := search(func(q string) ([]byte, error) { return fetch(c, endpoint, q) }, "q", "q", "")
+				out := search(func(string) {}, func(q string) ([]byte, error) { return fetch(c, endpoint, q) }, "q", "q", "")
 				if len(out.Items) != 1 || out.Items[0].Arg != "q" {
 					t.Fatal(out)
 				}
@@ -116,14 +117,16 @@ func TestDirectSearchBeforeSuggestions(t *testing.T) {
 		calls++
 		return json.Marshal([]any{q, []string{q + " 날씨"}})
 	}
-	initial := search(load, "서울", "서", "")
+	var started []string
+	prefetch := func(q string) { started = append(started, q) }
+	initial := search(prefetch, load, "서울", "서", "")
 	if calls != 0 || len(initial.Items) != 1 || initial.Items[0].Arg != "서울" || initial.Rerun != 0.1 || initial.Variables["pending_query"] != "서울" {
 		t.Fatal(initial, calls)
 	}
-	full := search(load, "서울", initial.Variables["pending_query"], "")
-	cached := search(load, "서울", "", "")
+	full := search(prefetch, load, "서울", initial.Variables["pending_query"], "")
+	cached := search(prefetch, load, "서울", "", "")
 	for _, out := range []feedback{full, cached} {
-		if calls != 1 || out.Rerun != 0 || len(out.Items) != 2 || out.Items[1].Autocomplete != "서울 날씨" {
+		if !slices.Equal(started, []string{"서울"}) || calls != 1 || out.Rerun != 0 || len(out.Items) != 2 || out.Items[1].Autocomplete != "서울 날씨" {
 			t.Fatal(out, calls)
 		}
 	}
@@ -132,7 +135,7 @@ func TestDirectSearchBeforeSuggestions(t *testing.T) {
 func TestEmptyInputWarmsSessionAndOffersSearchEntry(t *testing.T) {
 	for _, input := range []string{"", " "} {
 		var requests []string
-		out := search(func(q string) ([]byte, error) {
+		out := search(func(string) {}, func(q string) ([]byte, error) {
 			requests = append(requests, q)
 			return nil, errors.New("warmup unavailable")
 		}, input, "", "")
@@ -147,26 +150,26 @@ func TestPreviewWhileTyping(t *testing.T) {
 	load := func(q string) ([]byte, error) {
 		return json.Marshal([]any{q, []string{"서울 날씨", "서울 내일", "서울역"}})
 	}
-	out := search(load, "서울", "서울", "")
+	out := search(func(string) {}, load, "서울", "서울", "")
 	original := out.Items[1:]
 	for _, q := range []string{"서울 ㄴ", "서울 나", "서울 날", "서울 날씨"} {
-		out = search(load, q, out.Variables["pending_query"], out.Variables["suggestion_source"])
+		out = search(func(string) {}, load, q, out.Variables["pending_query"], out.Variables["suggestion_source"])
 		if out.Rerun == 0 || out.Items[0].Arg != q || !slices.Equal(out.Items[1:], original) {
 			t.Fatal(q, out)
 		}
 	}
-	elsewhere := search(load, "부산", "", out.Variables["suggestion_source"])
+	elsewhere := search(func(string) {}, load, "부산", "", out.Variables["suggestion_source"])
 	if len(elsewhere.Items) != 1 {
 		t.Fatal(elsewhere)
 	}
 	for _, edited := range []string{"서울 날", "서울역", ""} {
-		changed := search(load, edited, out.Variables["pending_query"], out.Variables["suggestion_source"])
+		changed := search(func(string) {}, load, edited, out.Variables["pending_query"], out.Variables["suggestion_source"])
 		if len(changed.Items) != 1 || changed.Variables["suggestion_source"] != "" {
 			t.Fatal(edited, changed)
 		}
 	}
 	// A confirmed empty result removes the preview.
-	full := search(func(q string) ([]byte, error) { return json.Marshal([]any{q, []string{}}) }, "서울 날씨", out.Variables["pending_query"], out.Variables["suggestion_source"])
+	full := search(func(string) {}, func(q string) ([]byte, error) { return json.Marshal([]any{q, []string{}}) }, "서울 날씨", out.Variables["pending_query"], out.Variables["suggestion_source"])
 	if len(full.Items) != 1 || full.Rerun != 0 {
 		t.Fatal(full)
 	}
@@ -191,16 +194,65 @@ func TestAlfredDecomposedKeyboardInput(t *testing.T) {
 	load := func(q string) ([]byte, error) {
 		return json.Marshal([]any{q, []string{"평생교육", "평생교육원", "평생교육원"}})
 	}
-	out := search(load, inputs[0], inputs[0], "")
+	out := search(func(string) {}, load, inputs[0], inputs[0], "")
 	for _, q := range inputs[1:] {
 		previous := out.Items[1:]
-		out = search(load, q, out.Variables["pending_query"], out.Variables["suggestion_source"])
+		out = search(func(string) {}, load, q, out.Variables["pending_query"], out.Variables["suggestion_source"])
 		if !slices.Equal(previous, out.Items[1:]) || len(previous) != 2 {
 			t.Fatal(q, out)
 		}
-		out = search(load, q, out.Variables["pending_query"], out.Variables["suggestion_source"])
+		out = search(func(string) {}, load, q, out.Variables["pending_query"], out.Variables["suggestion_source"])
 	}
 	if len(out.Items) != 2 || out.Items[1].Title != "평생교육원" {
 		t.Fatal(out)
+	}
+}
+
+func TestStalePreviewAndRefresh(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("alfred_workflow_cache", dir)
+	const q = "서울"
+	path := filepath.Join(dir, cache.Key("google", q)+".json")
+	age := func(d time.Duration) {
+		stamp := time.Now().Add(-d)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(path, []byte(`["서울",["서울역","서울 날씨"]]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	age(time.Minute)
+	starts := 0
+	start := func(query string) {
+		if query != q {
+			t.Fatal(query)
+		}
+		starts++
+	}
+	offline := func(string) ([]byte, error) { return nil, errors.New("offline") }
+	initial := search(start, offline, q, "", "서")
+	if starts != 1 || len(initial.Items) != 3 || initial.Items[1].Arg != "서울역" || initial.Rerun != 0.1 || initial.Variables["suggestion_source"] != q {
+		t.Fatal(initial)
+	}
+	rerun := func(load suggestionLoader) feedback {
+		return search(start, load, q, initial.Variables["pending_query"], initial.Variables["suggestion_source"])
+	}
+	failed := rerun(offline)
+	if !slices.Equal(initial.Items, failed.Items) || failed.Rerun != 0 {
+		t.Fatal(failed)
+	}
+	age(previewMaxAge + time.Second)
+	if expired := rerun(offline); len(expired.Items) != 1 {
+		t.Fatal(expired)
+	}
+	age(time.Minute)
+	full := rerun(func(string) ([]byte, error) { return []byte(`["서울",["서울 날씨","서울역"]]`), nil })
+	if len(full.Items) != 3 || full.Items[2] != initial.Items[1] || full.Items[1] != initial.Items[2] || full.Rerun != 0 {
+		t.Fatal(full)
+	}
+	cached := search(start, offline, q, "", "")
+	if starts != 1 || !slices.Equal(full.Items, cached.Items) || cached.Rerun != 0 {
+		t.Fatal(cached)
 	}
 }
