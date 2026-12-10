@@ -3,21 +3,30 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/inchanS/AlfGoogleSuggestPlus/internal/cache"
 )
 
-const requestTimeout = 1500 * time.Millisecond
-const sessionIdle = 10 * time.Second
+const (
+	requestTimeout    = 1500 * time.Millisecond
+	sessionIdle       = 2 * time.Minute
+	sessionSocketName = "session-v4.sock"
+	sessionLockName   = "session-v4.lock"
+)
 
 // macOS limits Unix socket paths to 103 bytes. Alfred's cache path can be longer.
 func sessionDir() string {
@@ -34,12 +43,60 @@ type sessionRequest struct {
 	Prefetch     bool
 }
 
+func sessionServeArgs(initial *sessionRequest) []string {
+	if initial == nil {
+		return []string{"--session", "serve"}
+	}
+	if initial.Query == "" {
+		return []string{"--session", "serve", "warmup"}
+	}
+	if initial.Prefetch {
+		return []string{"--session", "serve", "prefetch", strconv.FormatInt(initial.InputStarted, 10), initial.Query}
+	}
+	return []string{"--session", "serve"}
+}
+
+func parseServeRequest(args []string) (*sessionRequest, bool) {
+	switch len(args) {
+	case 0:
+		return nil, true
+	case 1:
+		if args[0] == "warmup" {
+			return &sessionRequest{}, true
+		}
+	case 3:
+		if args[0] == "prefetch" {
+			started, err := strconv.ParseInt(args[1], 10, 64)
+			if err != nil {
+				return nil, false
+			}
+			return &sessionRequest{InputStarted: started, Query: args[2], Prefetch: true}, true
+		}
+	}
+	return nil, false
+}
+
 func sessionPrefetch(query string) {
 	_, _ = requestSession(sessionRequest{Query: query, Prefetch: true, InputStarted: inputStarted})
 }
 
 func sessionFetch(query string) ([]byte, error) {
 	return requestSession(sessionRequest{Query: query})
+}
+
+func newSessionHTTPClient() *http.Client {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	var transport *http.Transport
+	if ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{ForceAttemptHTTP2: true}
+	}
+	transport.IdleConnTimeout = sessionIdle
+	transport.TLSClientConfig = &tls.Config{
+		ClientSessionCache: tls.NewLRUClientSessionCache(4),
+	}
+	return &http.Client{Timeout: requestTimeout, Transport: transport}
 }
 
 func requestSession(req sessionRequest) ([]byte, error) {
@@ -50,38 +107,39 @@ func requestSession(req sessionRequest) ([]byte, error) {
 	}
 	dialer := net.Dialer{Deadline: deadline}
 	dir := sessionDir()
-	socket := filepath.Join(dir, "session-v3.sock")
-	// A cold or unavailable worker must not hold up the direct search row.
-	startBudget := 150 * time.Millisecond
-	if oneWay {
-		startBudget = 15 * time.Millisecond
-	}
-	var conn net.Conn
-	err := privateSessionDir(dir)
-	if err == nil {
-		conn, err = dialer.Dial("unix", socket)
-		if err != nil {
-			conn, err = startSession(socket, startBudget, dialer)
-		}
-	}
-	if err == nil {
-		defer conn.Close()
-		conn.SetDeadline(deadline)
-		var body []byte
-		if err := json.NewEncoder(conn).Encode(req); err == nil {
-			if oneWay {
+	socket := filepath.Join(dir, sessionSocketName)
+	if err := privateSessionDir(dir); err == nil {
+		conn, dialErr := dialer.Dial("unix", socket)
+		if oneWay {
+			if dialErr == nil {
+				defer conn.Close()
+				_ = conn.SetDeadline(deadline)
+				_ = json.NewEncoder(conn).Encode(req)
 				return nil, nil
 			}
-			if err := json.NewDecoder(conn).Decode(&body); err == nil {
-				// A nil body acknowledges warmup or an upstream failure.
-				if req.Query != "" && body == nil {
-					return nil, errors.New("no suggestion response")
+			// Cold start: hand off warmup/prefetch via CLI args and return immediately.
+			_ = launchSession(sessionServeArgs(&req))
+			return nil, nil
+		}
+		if dialErr != nil {
+			conn, dialErr = startSession(socket, 150*time.Millisecond, dialer)
+		}
+		if dialErr == nil {
+			body, answered, readErr := roundTripSession(conn, req, deadline)
+			if answered {
+				return body, readErr
+			}
+			// Daemon may have closed mid-shutdown; try restarting once if budget permits.
+			if time.Now().Before(deadline.Add(-150 * time.Millisecond)) {
+				if retryConn, retryErr := startSession(socket, 150*time.Millisecond, dialer); retryErr == nil {
+					if body, answered, readErr = roundTripSession(retryConn, req, deadline); answered {
+						return body, readErr
+					}
 				}
-				return body, nil
 			}
 		}
 	}
-	if req.Query == "" || req.Prefetch {
+	if oneWay {
 		return nil, nil
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
@@ -92,17 +150,52 @@ func requestSession(req sessionRequest) ([]byte, error) {
 	return fetchContext(ctx, http.DefaultClient, endpoint, req.Query)
 }
 
-func startSession(socket string, budget time.Duration, dialer net.Dialer) (net.Conn, error) {
+func roundTripSession(conn net.Conn, req sessionRequest, deadline time.Time) ([]byte, bool, error) {
+	defer conn.Close()
+	_ = conn.SetDeadline(deadline)
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		return nil, false, err
+	}
+	var status [1]byte
+	if _, err := io.ReadFull(conn, status[:]); err != nil {
+		return nil, false, err
+	}
+	if status[0] == '0' {
+		if req.Query != "" {
+			return nil, true, errors.New("no suggestion response")
+		}
+		return nil, true, nil
+	}
+	if status[0] != '1' {
+		return nil, false, errors.New("invalid session response")
+	}
+	body, err := io.ReadAll(io.LimitReader(conn, maxResponse+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(body) > maxResponse {
+		return nil, true, errors.New("suggestion response too large")
+	}
+	return body, true, nil
+}
+
+func launchSession(args []string) error {
 	exe, err := os.Executable()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	cmd := exec.Command(exe, "--session", "serve")
+	cmd := exec.Command(exe, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+func startSession(socket string, budget time.Duration, dialer net.Dialer) (net.Conn, error) {
+	if err := launchSession(sessionServeArgs(nil)); err != nil {
 		return nil, err
 	}
-	_ = cmd.Process.Release()
 	// Simultaneous launches elect one listener under the file lock.
 	until := time.Now().Add(budget)
 	for {
@@ -114,34 +207,57 @@ func startSession(socket string, budget time.Duration, dialer net.Dialer) (net.C
 	}
 }
 
-func privateSessionDir(dir string) error {
-	if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
-		return err
+func forwardSession(socket string, req sessionRequest) {
+	until := time.Now().Add(500 * time.Millisecond)
+	for {
+		conn, err := net.DialTimeout("unix", socket, 50*time.Millisecond)
+		if err == nil {
+			_ = conn.SetDeadline(time.Now().Add(100 * time.Millisecond))
+			_ = json.NewEncoder(conn).Encode(req)
+			_ = conn.Close()
+			return
+		}
+		if time.Now().After(until) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+func privateSessionDir(dir string) error {
 	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		if mkErr := os.Mkdir(dir, 0o700); mkErr != nil && !os.IsExist(mkErr) {
+			return mkErr
+		}
+		info, err = os.Lstat(dir)
+	}
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() || info.Mode().Perm() != 0700 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+	if !info.IsDir() || info.Mode().Perm() != 0o700 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
 		return errors.New("invalid session directory")
 	}
 	return nil
 }
 
-func serveSession() error {
+func serveSession(initial *sessionRequest) error {
 	dir := sessionDir()
 	if err := privateSessionDir(dir); err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, "session-v3.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(filepath.Join(dir, sessionLockName), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
+	socket := filepath.Join(dir, sessionSocketName)
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return err
+		if initial != nil {
+			forwardSession(socket, *initial)
+		}
+		return nil
 	}
-	socket := filepath.Join(dir, "session-v3.sock")
 	// A killed worker can leave a stale socket. Only the lock owner may replace it.
 	if err := os.Remove(socket); err != nil && !os.IsNotExist(err) {
 		return err
@@ -150,10 +266,25 @@ func serveSession() error {
 	if err != nil {
 		return err
 	}
-	defer listener.Close()
-	client := &http.Client{Timeout: requestTimeout}
+	client := newSessionHTTPClient()
 	defer client.CloseIdleConnections()
-	return runSession(listener, client, endpoint, sessionIdle)
+
+	var maintenance sync.WaitGroup
+	defer maintenance.Wait()
+	if cache.PruneDue() {
+		maintenance.Add(1)
+		go func() {
+			defer maintenance.Done()
+			cache.Prune()
+		}()
+	}
+
+	onResult := func(query string, body []byte) {
+		if _, err := decodeSuggestions(body, query); err == nil {
+			_ = cache.Write(cache.Key("google", query), body)
+		}
+	}
+	return runSession(listener, client, endpoint, sessionIdle, initial, onResult)
 }
 
 // Keep the latest speculative result until Alfred asks for it. A rerun that
@@ -171,6 +302,7 @@ type sessionLookups struct {
 	latestInput int64
 	preview     string
 	active      sync.WaitGroup
+	onResult    func(query string, body []byte)
 }
 
 func (s *sessionLookups) request(req sessionRequest, client *http.Client, url string) *lookup {
@@ -200,13 +332,17 @@ func (s *sessionLookups) request(req sessionRequest, client *http.Client, url st
 		go func() {
 			defer s.active.Done()
 			defer cancel()
-			job.body, _ = fetchContext(ctx, client, url, req.Query)
+			body, _ := fetchContext(ctx, client, url, req.Query)
+			job.body = body
 			s.mu.Lock()
 			if s.preview != req.Query && s.jobs[req.Query] == job {
 				delete(s.jobs, req.Query)
 			}
 			close(job.done)
 			s.mu.Unlock()
+			if len(body) > 0 && s.onResult != nil {
+				s.onResult(req.Query, body)
+			}
 		}()
 	}
 	if !req.Prefetch && s.preview == req.Query {
@@ -220,14 +356,43 @@ func (s *sessionLookups) request(req sessionRequest, client *http.Client, url st
 	return job
 }
 
-func runSession(listener *net.UnixListener, client *http.Client, url string, idle time.Duration) error {
+func writeSessionResponse(conn net.Conn, body []byte) {
+	if len(body) == 0 {
+		_, _ = conn.Write([]byte{'0'})
+		return
+	}
+	buf := make([]byte, 1+len(body))
+	buf[0] = '1'
+	copy(buf[1:], body)
+	_, _ = conn.Write(buf)
+}
+
+func runSession(listener *net.UnixListener, client *http.Client, url string, idle time.Duration, initial *sessionRequest, onResult func(string, []byte)) error {
 	var warm sync.Once
-	jobs := sessionLookups{jobs: make(map[string]*lookup)}
+	jobs := sessionLookups{jobs: make(map[string]*lookup), onResult: onResult}
+	// Close the listener before waiting on in-flight work so new clients
+	// never stall in a dead listen backlog during shutdown.
+	var closeOnce sync.Once
+	closeListener := func() { closeOnce.Do(func() { _ = listener.Close() }) }
 	defer jobs.active.Wait()
 	var active sync.WaitGroup
 	defer active.Wait()
+	defer closeListener()
+
+	if initial != nil {
+		if initial.Query == "" {
+			active.Add(1)
+			go func() {
+				defer active.Done()
+				warm.Do(func() { _, _ = fetch(client, url, "") })
+			}()
+		} else if initial.Prefetch {
+			jobs.request(*initial, client, url)
+		}
+	}
+
 	for {
-		listener.SetDeadline(time.Now().Add(idle))
+		_ = listener.SetDeadline(time.Now().Add(idle))
 		conn, err := listener.AcceptUnix()
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
@@ -239,20 +404,20 @@ func runSession(listener *net.UnixListener, client *http.Client, url string, idl
 		go func() {
 			defer active.Done()
 			defer conn.Close()
-			conn.SetDeadline(time.Now().Add(requestTimeout + 250*time.Millisecond))
+			_ = conn.SetDeadline(time.Now().Add(requestTimeout + 250*time.Millisecond))
 			var req sessionRequest
 			if json.NewDecoder(conn).Decode(&req) != nil {
 				return
 			}
 			if req.Query == "" {
-				_ = json.NewEncoder(conn).Encode(nil)
+				writeSessionResponse(conn, nil)
 				warm.Do(func() { _, _ = fetch(client, url, "") })
 				return
 			}
 			job := jobs.request(req, client, url)
 			if !req.Prefetch {
 				<-job.done
-				_ = json.NewEncoder(conn).Encode(job.body)
+				writeSessionResponse(conn, job.body)
 			}
 		}()
 	}

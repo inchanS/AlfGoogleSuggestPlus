@@ -6,6 +6,7 @@ package cache
 import (
 	"crypto/md5"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,13 +15,13 @@ import (
 	"time"
 )
 
-// Dir returns Alfred's workflow cache directory, or a temp fallback when the
-// workflow env var is absent (e.g. local runs and tests).
+// Dir returns Alfred's workflow cache directory, or a per-user temp fallback
+// when the workflow env var is absent (e.g. local runs and tests).
 func Dir() string {
 	if d := os.Getenv("alfred_workflow_cache"); d != "" {
 		return d
 	}
-	return filepath.Join(os.TempDir(), "googlesuggestplus-cache")
+	return filepath.Join(os.TempDir(), fmt.Sprintf("googlesuggestplus-cache-%d", os.Getuid()))
 }
 
 func path(key string) string {

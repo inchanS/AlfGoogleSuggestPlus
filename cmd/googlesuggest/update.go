@@ -61,7 +61,13 @@ func newer(tag, installed string) bool {
 }
 
 func latest(client *http.Client) (string, error) {
-	resp, err := client.Get(releaseAPI)
+	req, err := http.NewRequest(http.MethodGet, releaseAPI, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "AlfGoogleSuggestPlus")
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}

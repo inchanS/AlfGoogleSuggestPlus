@@ -16,6 +16,7 @@ class SearchInputTests(unittest.TestCase):
         entry = inputs[0]
         self.assertEqual(entry["type"], "alfred.workflow.input.scriptfilter")
         self.assertEqual(entry["config"]["argumenttype"], 1)  # Argument Optional, so entering the keyword starts warmup
+        self.assertEqual(entry["config"]["argumenttrimmode"], 1)  # Preserve trailing space for next-word suggestions
         self.assertTrue(entry["config"]["withspace"])
         self.assertEqual(entry["config"]["scriptfile"], "googlesuggest")
 

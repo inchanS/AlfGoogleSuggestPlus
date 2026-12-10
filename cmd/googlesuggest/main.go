@@ -10,18 +10,24 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/inchanS/AlfGoogleSuggestPlus/internal/cache"
 )
 
 const endpoint = "https://suggestqueries.google.com/complete/search"
-const suggestionMaxAge = 30 * time.Second
-const previewMaxAge = 5 * time.Minute
+const suggestionMaxAge = 3 * time.Minute
+const previewMaxAge = 10 * time.Minute
 const maxResponse = 1 << 20
+
+var (
+	hangulInitials = []rune("ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ")
+	hangulVowels   = [...]string{"ㅏ", "ㅐ", "ㅑ", "ㅒ", "ㅓ", "ㅔ", "ㅕ", "ㅖ", "ㅗ", "ㅗㅏ", "ㅗㅐ", "ㅗㅣ", "ㅛ", "ㅜ", "ㅜㅓ", "ㅜㅔ", "ㅜㅣ", "ㅠ", "ㅡ", "ㅡㅣ", "ㅣ"}
+	hangulFinals   = [...]string{"", "ㄱ", "ㄲ", "ㄱㅅ", "ㄴ", "ㄴㅈ", "ㄴㅎ", "ㄷ", "ㄹ", "ㄹㄱ", "ㄹㅁ", "ㄹㅂ", "ㄹㅅ", "ㄹㅌ", "ㄹㅍ", "ㄹㅎ", "ㅁ", "ㅂ", "ㅂㅅ", "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ"}
+)
 
 type itemVariables struct {
 	Action string `json:"suggest_action"`
@@ -98,7 +104,7 @@ func decodeSuggestions(body []byte, query string) ([]string, error) {
 	var words []string
 	var echoed string
 	if !utf8.Valid(body) || json.Unmarshal(body, &fields) != nil || len(fields) < 2 ||
-		json.Unmarshal(fields[0], &echoed) != nil || echoed != query ||
+		json.Unmarshal(fields[0], &echoed) != nil || composeHangul(echoed) != composeHangul(query) ||
 		json.Unmarshal(fields[1], &words) != nil || words == nil {
 		return nil, errors.New("invalid suggestion response")
 	}
@@ -152,14 +158,14 @@ func continuesInput(previous, current string) bool {
 }
 
 func hangulKeys(r rune) string {
-	const initials = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
-	vowels := [...]string{"ㅏ", "ㅐ", "ㅑ", "ㅒ", "ㅓ", "ㅔ", "ㅕ", "ㅖ", "ㅗ", "ㅗㅏ", "ㅗㅐ", "ㅗㅣ", "ㅛ", "ㅜ", "ㅜㅓ", "ㅜㅔ", "ㅜㅣ", "ㅠ", "ㅡ", "ㅡㅣ", "ㅣ"}
-	finals := [...]string{"", "ㄱ", "ㄲ", "ㄱㅅ", "ㄴ", "ㄴㅈ", "ㄴㅎ", "ㄷ", "ㄹ", "ㄹㄱ", "ㄹㅁ", "ㄹㅂ", "ㄹㅅ", "ㄹㅌ", "ㄹㅍ", "ㄹㅎ", "ㅁ", "ㅂ", "ㅂㅅ", "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ"}
+	if r >= 'ᄀ' && r <= 'ᄒ' {
+		return string(hangulInitials[r-'ᄀ'])
+	}
 	if r < '가' || r > '힣' {
 		return string(r)
 	}
 	n := r - '가'
-	return string([]rune(initials)[n/(21*28)]) + vowels[n/28%21] + finals[n%28]
+	return string(hangulInitials[n/(21*28)]) + hangulVowels[n/28%21] + hangulFinals[n%28]
 }
 
 func search(prefetch func(string), load suggestionLoader, query, pendingQuery, sourceQuery string) feedback {
@@ -169,10 +175,12 @@ func search(prefetch func(string), load suggestionLoader, query, pendingQuery, s
 		out.Items = append(out.Items, item{UID: "input", Title: "Google 검색어 입력", Subtitle: "검색어를 입력하세요"})
 		return out
 	}
+	query = strings.TrimLeftFunc(query, unicode.IsSpace)
+	direct := strings.TrimSpace(query)
 	add := func(uid, word string) {
 		out.Items = append(out.Items, item{UID: uid, Title: word, Arg: word, Autocomplete: word, Subtitle: "Google에서 검색"})
 	}
-	add("direct", query)
+	add("direct", direct)
 	words, stamp := cachedSuggestions(query)
 	listQuery := query
 	fresh := words != nil && time.Since(stamp) <= suggestionMaxAge
@@ -188,9 +196,6 @@ func search(prefetch func(string), load suggestionLoader, query, pendingQuery, s
 		out.Variables = map[string]string{"suggestion_source": query}
 	} else {
 		out.Variables = map[string]string{"pending_query": query}
-		if time.Since(stamp) > previewMaxAge {
-			words = nil
-		}
 		if pendingQuery == "" {
 			pendingQuery = sourceQuery
 		}
@@ -202,7 +207,12 @@ func search(prefetch func(string), load suggestionLoader, query, pendingQuery, s
 			out.Variables["suggestion_source"] = listQuery
 		}
 	}
-	seen := map[string]bool{"": true, composeHangul(listQuery): true}
+	seen := map[string]bool{
+		"":                       true,
+		composeHangul(direct):    true,
+		composeHangul(query):     true,
+		composeHangul(listQuery): true,
+	}
 	for _, word := range words {
 		key := composeHangul(word)
 		if !seen[key] {
@@ -218,8 +228,13 @@ func main() {
 		cache.Prune()
 		return
 	}
-	if len(os.Args) == 3 && os.Args[1] == "--session" && os.Args[2] == "serve" {
-		if err := serveSession(); err != nil {
+	if len(os.Args) >= 3 && os.Args[1] == "--session" && os.Args[2] == "serve" {
+		initial, ok := parseServeRequest(os.Args[3:])
+		if !ok {
+			fmt.Fprintln(os.Stderr, "invalid session arguments")
+			return
+		}
+		if err := serveSession(initial); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 		}
 		return
@@ -246,24 +261,34 @@ func main() {
 		query = os.Args[1]
 	}
 	out := feedback{Items: []item{}, SkipKnowledge: true}
-	if query == updateCommand {
+	if strings.TrimSpace(query) == updateCommand {
 		out.Items = append(out.Items, item{Variables: &itemVariables{Action: "update"}, UID: updateCommand, Title: "업데이트 확인 및 설치", Arg: updateCommand, Subtitle: "Enter로 최신 GitHub 릴리스를 확인합니다"})
 	} else {
 		dir := os.Getenv("alfred_workflow_cache")
 		auto := dir != "" && current != "" && os.Getenv("automatic_updates") != "0"
 		var tag string
 		if auto {
-			tag = schedule(dir, startCheck)
+			if os.Getenv("update_checked") == "1" {
+				tag = os.Getenv("update_tag")
+			} else {
+				tag = schedule(dir, startCheck)
+			}
 		}
 		out = search(sessionPrefetch, sessionFetch, query, os.Getenv("pending_query"), os.Getenv("suggestion_source"))
+		if auto {
+			if out.Variables == nil {
+				out.Variables = make(map[string]string, 2)
+			}
+			out.Variables["update_checked"] = "1"
+			if tag != "" {
+				out.Variables["update_tag"] = tag
+			}
+		}
 		if newer(tag, current) {
-			out.Items = slices.Insert(out.Items, 1, item{Variables: &itemVariables{Action: "update"}, UID: updateCommand, Title: "AlfGoogleSuggestPlus " + tag + " 업데이트", Arg: updateCommand, Subtitle: "Enter로 내려받고 Alfred에서 설치"})
+			out.Items = append(out.Items, item{Variables: &itemVariables{Action: "update"}, UID: updateCommand, Title: "AlfGoogleSuggestPlus " + tag + " 업데이트", Arg: updateCommand, Subtitle: "Enter로 내려받고 Alfred에서 설치"})
 		}
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
 		os.Exit(1)
-	}
-	if cache.PruneDue() {
-		_ = startBackground("--cache", "prune")
 	}
 }

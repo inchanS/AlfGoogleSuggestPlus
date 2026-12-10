@@ -50,7 +50,7 @@ func TestQueryAndCache(t *testing.T) {
 			if len(files) != 1 {
 				t.Fatal(files)
 			}
-			old := time.Now().Add(-31 * time.Second)
+			old := time.Now().Add(-suggestionMaxAge - time.Second)
 			if err := os.Chtimes(files[0], old, old); err != nil {
 				t.Fatal(err)
 			}
@@ -152,11 +152,16 @@ func TestPreviewWhileTyping(t *testing.T) {
 	}
 	out := search(func(string) {}, load, "서울", "서울", "")
 	original := out.Items[1:]
-	for _, q := range []string{"서울 ㄴ", "서울 나", "서울 날", "서울 날씨"} {
+	for _, q := range []string{"서울 ", "서울 ㄴ", "서울 나", "서울 날"} {
 		out = search(func(string) {}, load, q, out.Variables["pending_query"], out.Variables["suggestion_source"])
-		if out.Rerun == 0 || out.Items[0].Arg != q || !slices.Equal(out.Items[1:], original) {
+		if out.Rerun == 0 || out.Items[0].Arg != strings.TrimSpace(q) || !slices.Equal(out.Items[1:], original) {
 			t.Fatal(q, out)
 		}
+	}
+	// When the typed query matches one of the preview suggestions, omit the duplicate row.
+	out = search(func(string) {}, load, "서울 날씨", out.Variables["pending_query"], out.Variables["suggestion_source"])
+	if out.Rerun == 0 || out.Items[0].Arg != "서울 날씨" || !slices.Equal(out.Items[1:], original[1:]) {
+		t.Fatal("서울 날씨", out)
 	}
 	elsewhere := search(func(string) {}, load, "부산", "", out.Variables["suggestion_source"])
 	if len(elsewhere.Items) != 1 {
@@ -176,7 +181,7 @@ func TestPreviewWhileTyping(t *testing.T) {
 }
 
 func TestHangulInputContinuation(t *testing.T) {
-	for _, pair := range [][2]string{{"ㄴ", "나"}, {"나", "날"}, {"고", "과"}, {"설", "서루"}, {"읽", "일거"}} {
+	for _, pair := range [][2]string{{"ㄴ", "나"}, {"ᄂ", "나"}, {"나", "날"}, {"고", "과"}, {"설", "서루"}, {"읽", "일거"}} {
 		if !continuesInput(pair[0], pair[1]) {
 			t.Fatal(pair)
 		}
@@ -185,6 +190,27 @@ func TestHangulInputContinuation(t *testing.T) {
 		if continuesInput(pair[0], pair[1]) {
 			t.Fatal(pair)
 		}
+	}
+}
+
+func TestDecodeNormalizedHangulEchoAndTrailingSpace(t *testing.T) {
+	// Google may echo precomposed Hangul (NFC) for a decomposed (NFD) query.
+	words, err := decodeSuggestions([]byte(`["한",["한글","한국"]]`), "한")
+	if err != nil || !slices.Equal(words, []string{"한글", "한국"}) {
+		t.Fatalf("words=%v err=%v", words, err)
+	}
+
+	t.Setenv("alfred_workflow_cache", t.TempDir())
+	var requested string
+	out := search(func(string) {}, func(q string) ([]byte, error) {
+		requested = q
+		return json.Marshal([]any{q, []string{"서울", "서울 맛집", "서울 날씨"}})
+	}, "  서울 ", "서울 ", "")
+	if requested != "서울 " {
+		t.Fatalf("requested = %q, want %q", requested, "서울 ")
+	}
+	if len(out.Items) != 3 || out.Items[0].Arg != "서울" || out.Items[1].Arg != "서울 맛집" || out.Items[2].Arg != "서울 날씨" {
+		t.Fatalf("unexpected items: %+v", out.Items)
 	}
 }
 
@@ -198,7 +224,11 @@ func TestAlfredDecomposedKeyboardInput(t *testing.T) {
 	for _, q := range inputs[1:] {
 		previous := out.Items[1:]
 		out = search(func(string) {}, load, q, out.Variables["pending_query"], out.Variables["suggestion_source"])
-		if !slices.Equal(previous, out.Items[1:]) || len(previous) != 2 {
+		want := previous
+		if composeHangul(q) == "평생교육" {
+			want = previous[1:]
+		}
+		if !slices.Equal(want, out.Items[1:]) || len(previous) != 2 {
 			t.Fatal(q, out)
 		}
 		out = search(func(string) {}, load, q, out.Variables["pending_query"], out.Variables["suggestion_source"])
@@ -222,7 +252,8 @@ func TestStalePreviewAndRefresh(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`["서울",["서울역","서울 날씨"]]`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	age(time.Minute)
+	staleAge := suggestionMaxAge + time.Minute
+	age(staleAge)
 	starts := 0
 	start := func(query string) {
 		if query != q {
@@ -246,7 +277,7 @@ func TestStalePreviewAndRefresh(t *testing.T) {
 	if expired := rerun(offline); len(expired.Items) != 1 {
 		t.Fatal(expired)
 	}
-	age(time.Minute)
+	age(staleAge)
 	full := rerun(func(string) ([]byte, error) { return []byte(`["서울",["서울 날씨","서울역"]]`), nil })
 	if len(full.Items) != 3 || full.Items[2] != initial.Items[1] || full.Items[1] != initial.Items[2] || full.Rerun != 0 {
 		t.Fatal(full)
