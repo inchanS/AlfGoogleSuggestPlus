@@ -21,6 +21,7 @@ import (
 
 const (
 	updateCommand = "workflow:update"
+	devVersion    = "v.test"
 	releaseAPI    = "https://api.github.com/repos/inchanS/AlfGoogleSuggestPlus/releases/latest"
 	assetName     = "AlfGoogleSuggestPlus.alfredworkflow"
 	releaseKey    = "__latest_release"
@@ -167,11 +168,17 @@ func install(client *http.Client, current string, open func(string) error) (stri
 	if err != nil {
 		return "", err
 	}
-	if _, ok := versionParts(current); !ok {
-		return "", errors.New("설치 버전을 확인할 수 없습니다")
-	}
-	if !newer(tag, current) {
-		return "설치할 새 버전이 없습니다.", nil
+	if current == devVersion {
+		if tag == "" {
+			return "설치할 새 버전이 없습니다.", nil
+		}
+	} else {
+		if _, ok := versionParts(current); !ok {
+			return "", errors.New("설치 버전을 확인할 수 없습니다")
+		}
+		if !newer(tag, current) {
+			return "설치할 새 버전이 없습니다.", nil
+		}
 	}
 	resp, err := client.Get("https://github.com/inchanS/AlfGoogleSuggestPlus/releases/download/" + tag + "/" + assetName)
 	if err != nil {

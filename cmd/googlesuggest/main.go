@@ -265,7 +265,7 @@ func main() {
 		out.Items = append(out.Items, item{Variables: &itemVariables{Action: "update"}, UID: updateCommand, Title: "업데이트 확인 및 설치", Arg: updateCommand, Subtitle: "Enter로 최신 GitHub 릴리스를 확인합니다"})
 	} else {
 		dir := os.Getenv("alfred_workflow_cache")
-		auto := dir != "" && current != "" && os.Getenv("automatic_updates") != "0"
+		auto := dir != "" && current != "" && current != devVersion && os.Getenv("automatic_updates") != "0"
 		var tag string
 		if auto {
 			if os.Getenv("update_checked") == "1" {

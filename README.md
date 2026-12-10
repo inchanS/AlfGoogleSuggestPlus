@@ -73,7 +73,7 @@ go vet ./...
 ./make.sh
 ```
 
-`./build.sh`는 arm64와 amd64를 각각 빌드해 `workflow/googlesuggest`로 결합하고 두 아키텍처의 서명을 확인합니다. `./make.sh`는 빌드부터 plist 검사와 압축 검증까지 실행한 뒤 루트에 설치 패키지를 생성합니다. 로컬 빌드는 `VERSION`에서, 태그 릴리스는 태그에서 버전을 읽어 배포용 plist의 `{{VERSION_INFO}}` 자리를 채웁니다. 배포 패키지에는 프로젝트의 [MIT 라이선스](LICENSE), AlfNaverSearchPlus에서 가져온 코드의 [원본 MIT 고지](workflow/LICENSE-Naver), 공식 Google Suggest 아이콘의 [BSD 3-Clause 고지](workflow/LICENSE-icon)가 포함됩니다.
+`./build.sh`는 arm64와 amd64를 각각 빌드해 `workflow/googlesuggest`로 결합하고 두 아키텍처의 서명을 확인합니다. `./make.sh`는 빌드부터 plist 검사와 압축 검증까지 실행한 뒤 루트에 설치 패키지를 생성합니다. 로컬 빌드는 `VERSION`(기본 `v.test`)에서, 태그 릴리스는 태그에서 버전을 읽어 배포용 plist의 `{{VERSION_INFO}}` 자리를 채웁니다. `v.test` 빌드에서는 주간 자동 업데이트 확인을 생략하되, `g workflow:update`를 실행하면 최신 정식 릴리스를 내려받아 설치할 수 있습니다. 배포 패키지에는 프로젝트의 [MIT 라이선스](LICENSE), AlfNaverSearchPlus에서 가져온 코드의 [원본 MIT 고지](workflow/LICENSE-Naver), 공식 Google Suggest 아이콘의 [BSD 3-Clause 고지](workflow/LICENSE-icon)가 포함됩니다.
 
 ### GitHub 릴리스
 

@@ -180,3 +180,60 @@ func TestPackageIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestDevVersionManualUpdate(t *testing.T) {
+	if newer("v1.10.0", devVersion) {
+		t.Fatal("dev version should not trigger automatic update banner")
+	}
+	var packageBody bytes.Buffer
+	writer := zip.NewWriter(&packageBody)
+	for _, name := range []string{"info.plist", "googlesuggest"} {
+		member, err := writer.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := "fixture"
+		if name == "info.plist" {
+			body = `<plist version="1.0"><dict><key>bundleid</key><string>com.inchans.alfgooglesuggestplus</string><key>version</key><string>1.10.0</string></dict></plist>`
+		}
+		if _, err = member.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		current string
+		status  int
+		opened  bool
+		wantErr bool
+	}{
+		{"dev installs latest", devVersion, 200, true, false},
+		{"dev without releases", devVersion, 404, false, false},
+		{"invalid installed version", "bad", 200, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("alfred_workflow_cache", t.TempDir())
+			client := &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.String() == releaseAPI {
+					if tc.status == 404 {
+						return reply(404, `{}`)
+					}
+					return reply(200, fmt.Sprintf(`{"tag_name":"v1.10.0","assets":[{"name":%q}]}`, assetName))
+				}
+				return reply(200, packageBody.String())
+			})}
+			opened := false
+			_, err := install(client, tc.current, func(string) error {
+				opened = true
+				return nil
+			})
+			if (err != nil) != tc.wantErr || opened != tc.opened {
+				t.Fatalf("opened=%v err=%v", opened, err)
+			}
+		})
+	}
+}
